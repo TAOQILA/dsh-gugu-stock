@@ -5,7 +5,7 @@
     "detail": "docs/DETAIL.en.md"
   },
   "nav": "Gugu Stock",
-  "title": "Gugu Stock v1.24.4 · Personal ledger",
+  "title": "Gugu Stock v1.24.6 · Personal ledger",
   "openCsv": "Open CSV",
   "sampleNow": "Sample now",
   "makeChart": "Generate chart",
@@ -23,5 +23,5 @@
   "error": "Action failed",
   "emptyCsv": "No rows yet — click \"Sample now\" first.",
   "brand": "Gugu Stock",
-  "titleSuffix": "v1.24.4 · Personal ledger"
+  "titleSuffix": "v1.24.6 · Personal ledger"
 }

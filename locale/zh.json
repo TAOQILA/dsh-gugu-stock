@@ -5,7 +5,7 @@
     "detail": "docs/DETAIL.md"
   },
   "nav": "谷谷股",
-  "title": "谷谷股 v1.24.4 · 自用小账本",
+  "title": "谷谷股 v1.24.6 · 自用小账本",
   "openCsv": "打开 csv 文件",
   "sampleNow": "立即采样",
   "makeChart": "生成谷谷股图",
@@ -23,5 +23,5 @@
   "error": "操作失败",
   "emptyCsv": "CSV 还没有数据，先点一次「立即采样」。",
   "brand": "谷谷股",
-  "titleSuffix": "v1.24.4 · 自用小账本"
+  "titleSuffix": "v1.24.6 · 自用小账本"
 }

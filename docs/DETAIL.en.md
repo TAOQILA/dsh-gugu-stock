@@ -1,4 +1,4 @@
-# Gugu Stock v1.24.4 · Personal ledger (dsh-gugu-stock)
+# Gugu Stock v1.24.6 · Personal ledger (dsh-gugu-stock)
 
 A DeepSeek Harness plugin that keeps one local CSV of "money balances" and draws
 the balance line chart and the spend bar chart from it, in Python, on demand.

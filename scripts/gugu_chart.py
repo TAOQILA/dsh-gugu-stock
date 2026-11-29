@@ -1420,40 +1420,78 @@ def build_total(
 ) -> dict:
     """消耗累计图（v1.23）：横轴日期，纵轴每种数据从窗口开头累计下来的消耗量。
 
-    余额型（ds/wb/阿里云）用 spend_by_day 的「掉下去多少算花多少」逐日累加；
-    ut 用每日 token 增量逐日累加（紫色、半透明、垫在其它线后面）。
+    余额型（ds/wb/阿里云）逐条记录累加「掉下去多少算花多少」；ut 逐条增量累加
+    （紫色、半透明、垫在其它线后面）。每条 CSV 记录都是一个节点（v1.24.5 用户
+    m16867），但只有每天最后一条节点画可见的 marker 与数值。
     """
     wanted = resolve_sources(sources, with_wb)
     percents = resolve_scales(scales, wb_scale)
-    daily = {name: spend_by_day(rows, name) if wanted[name] else {} for name in LEVEL_SERIES}
     tokens_by_day = ut_daily(rows) if wanted[TOKEN_SERIES] else {}
     drawn = [name for name in SERIES_ORDER if wanted[name]]
     if not drawn:
         die(2, "GUGU_EMPTY 启用的序列里没有可画的数据")
 
+    day_index = {date: index for index, date in enumerate(window)}
     running = {name: 0.0 for name in SERIES_ORDER}
     series_points: dict[str, list[dict]] = {name: [] for name in SERIES_ORDER}
+    daily_last: dict[str, dict[str, dict]] = {name: {} for name in SERIES_ORDER}
     every: list[dict] = []
-    for index, date in enumerate(window):
-        x = index + 0.5
-        for name in drawn:
-            if name == TOKEN_SERIES:
-                day_total = ut_day_info(tokens_by_day, date)["value"]
-            else:
-                day_total = daily[name].get(date, 0.0)
-            running[name] = round(running[name] + float(day_total), 6)
+
+    # 余额型：每条 CSV 记录一个节点。逐条比较相邻记录，掉下去多少算花多少；
+    # 这样某天最后一条节点的累计值，正好等于原来按日聚合后的累计值。
+    for name in LEVEL_SERIES:
+        if not wanted[name]:
+            continue
+        previous: float | None = None
+        for date, time, row_kind, value in rows:
+            if row_kind != name:
+                continue
+            index = day_index.get(date)
+            # 与原 spend_by_day 口径一致：只把「窗口内某天发生的下降」计入累计，
+            # 窗口之前的下降不算（累计曲线从窗口第一天开始）。跨窗口边界那次
+            # 下降记在窗口内较低那条记录的日期上，这里 index 非空正好会算进去。
+            if previous is not None and previous > value and index is not None:
+                running[name] = round(running[name] + (previous - value), 6)
+            previous = value
+            if index is None:
+                continue
             point = {
                 "series": name,
                 "date": date,
-                "x": x,
+                "time": time,
+                "x": index + day_fraction(time),
                 "value": running[name],
                 "y": bar_height(name, running[name], percents),
-                # 用户 m15384：消耗累计图每个节点也显示数值（ut 用粗粒度中文单位，
-                # 余额型三条用整数）。
-                "text": token_label(running[name]) if name == TOKEN_SERIES else label_text(running[name]),
+                "text": label_text(running[name]),
             }
             series_points[name].append(point)
+            daily_last[name][date] = point
             every.append(point)
+
+    # ut：ut_daily 的 points 已把当天每条增量从 00:00 逐条累加成日内曲线；
+    # 叠加上「窗口开头到当天 0 点」的全局累计，就是每条 CSV 记录的累计值。
+    if wanted[TOKEN_SERIES]:
+        ut_global = 0.0
+        for date in window:
+            info = ut_day_info(tokens_by_day, date)
+            index = day_index[date]
+            for point_time, acc in info["points"]:
+                value = round(ut_global + float(acc), 6)
+                point = {
+                    "series": TOKEN_SERIES,
+                    "date": date,
+                    "time": point_time,
+                    "x": index + day_fraction(point_time),
+                    "value": value,
+                    "y": bar_height(TOKEN_SERIES, value, percents),
+                    "text": token_label(value),
+                }
+                series_points[TOKEN_SERIES].append(point)
+                # 循环结束时留下的就是这一天最后一条节点。
+                daily_last[TOKEN_SERIES][date] = point
+                every.append(point)
+            ut_global = round(ut_global + float(info["value"]), 6)
+        running[TOKEN_SERIES] = ut_global
 
     heights = [point["y"] for point in every] or [0.0]
     lo, hi = axis_bounds(heights)
@@ -1463,11 +1501,14 @@ def build_total(
         points = series_points[name]
         if not points:
             continue
+        points.sort(key=lambda point: point["x"])
         last = points[-1]
+        daily = [daily_last[name][date] for date in window if date in daily_last[name]]
         total_lines.append(
             {
                 "series": name,
                 "points": points,
+                "dailyLast": daily,
                 "total": last["value"],
                 "text": token_label(last["value"]) if name == TOKEN_SERIES else label_text(last["value"]),
             }
@@ -1811,8 +1852,8 @@ def render(meta: dict, out_path: str) -> None:
 
     if kind == "total":
         # 消耗累计图（v1.23）：每条线是从窗口开头累计下来的消耗；ut 只画紫色面积。
-        # 用户 m15384：每个节点都标出数值——三条余额型线各自错开一档，ut 的数字
-        # 统一挪到横轴下方那一行，免得紫色大数压住别人。
+        # v1.24.5（用户 m16867）：每条 CSV 记录都是一个节点、都参与连线，但只有
+        # 每天最后一条节点画可见的 marker 与数值——和余额折线图的口径一致。
         total_levels = {"ds": (9,), "wb": (-26, -40), "aliyun": (9, 22)}
         for line in meta.get("totalLines") or []:
             series_name = line["series"]
@@ -1822,9 +1863,11 @@ def render(meta: dict, out_path: str) -> None:
             xs = [point["x"] for point in series_points]
             ys = [point["y"] for point in series_points]
             if series_name == TOKEN_SERIES:
-                # ut 是面积图、累计到「亿」级，逐日标数字会糊成一片；它只在
-                # 画布底部留一行紫色总量（见下面 fig.text），不参与逐点标注。
+                # ut 画紫色累计面积；每日最后一条节点的「累计数值」挂到横轴下方
+                # （每个日期一个紫字，和折线图同样机制），不标在面积上以免糊成一片。
                 draw_token_area(ax, series_points, palette, zorder=1.2, alpha=0.30)
+                ut_daily_points = line.get("dailyLast") or series_points
+                ut_below.extend(ut_axis_items(meta, ut_daily_points))
                 continue
             mark = palette.get(f"{series_name}_mark", ds_mark_color)
             ax.plot(
@@ -1835,9 +1878,11 @@ def render(meta: dict, out_path: str) -> None:
                 zorder=3.0 if series_name == "ds" else 2.4,
                 solid_capstyle="round",
             )
+            # 只给「每天最后一条」节点画 marker + 数字；其余 CSV 行只留在连线上。
+            daily_points = line.get("dailyLast") or series_points
             ax.scatter(
-                xs,
-                ys,
+                [point["x"] for point in daily_points],
+                [point["y"] for point in daily_points],
                 s=26,
                 facecolor=palette["bg"],
                 edgecolor=mark,
@@ -1849,7 +1894,7 @@ def render(meta: dict, out_path: str) -> None:
             level = 0
             last_x = None
             x_right_total = float(meta["xRange"][1])
-            for item in series_points:
+            for item in daily_points:
                 if last_x is not None and item["x"] - last_x < 0.42:
                     level = (level + 1) % len(levels)
                 else:

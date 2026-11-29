@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
       zh: {
         nav: '谷谷股',
         brand: '谷谷股',
-        titleSuffix: 'v1.24.4 · 自用小账本',
+        titleSuffix: 'v1.24.6 · 自用小账本',
         // 折叠配置块
         configTitle: '配置',
         configToggleAria: '展开或收起配置',
@@ -111,7 +111,7 @@ window.__ModuleLoader__.load({
       en: {
         nav: 'Gugu Stock',
         brand: 'Gugu Stock',
-        titleSuffix: 'v1.24.4 · Personal ledger',
+        titleSuffix: 'v1.24.6 · Personal ledger',
         // Collapsible settings block
         configTitle: 'Settings',
         configToggleAria: 'Expand or collapse settings',
