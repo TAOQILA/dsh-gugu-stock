@@ -152,6 +152,63 @@ function normalizeUtBaseline (value) {
   return Math.min(UT_BASELINE_MAX, Math.max(0, Math.round(number)))
 }
 
+/**
+ * 「上次读到的 WB 账号明细」必须跨进程存活，理由和 utBaseline 一样：账号掉线时
+ * 上游会把该账号的 credits 字段整个略掉（dsh-connect-workbuddy 的
+ * workBuddyAccountCredits 用 `...answer === void 0 ? {} : {credits}` 构造），
+ * 于是这次的加总凭空少掉整整一个账号的余额——线上表现为「一条线突然掉一半，
+ * 第二天登录回来又突然涨回去」，花费柱状图还会多出一根上千积分的假柱子。
+ *
+ * 用户 m17435 的口径：WB 的两个账号是两个信源，跟 Tokens 那边「每个会话一个信源」
+ * 一样处理——读不到就沿用上次的读数，绝不当作 0。
+ *
+ * 形状：[{ id, name, value, at }]，id 缺失时退回用 name 当键。
+ */
+const WB_ACCOUNT_MAX = 16
+function normalizeWbAccounts (value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  const seen = new Set()
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue
+    const value2 = numeric(entry.value)
+    if (value2 === null || value2 < 0) continue
+    const id = typeof entry.id === 'string' && entry.id !== '' ? entry.id : ''
+    const name = typeof entry.name === 'string' && entry.name !== '' ? entry.name : ''
+    const key = id || name
+    if (key === '' || seen.has(key)) continue
+    seen.add(key)
+    const at = typeof entry.at === 'string' && entry.at !== '' ? entry.at : ''
+    out.push({ id, name, value: Number(value2.toFixed(6)), at })
+    if (out.length >= WB_ACCOUNT_MAX) break
+  }
+  return out
+}
+
+/**
+ * 这次读到的账号明细里，哪些是「本次读不到、沿用上次读数」。
+ *
+ * 判据刻意从宽到窄地分三层，因为「掉线」在不同上游版本里有不同长相：
+ *   1. credits 字段缺失 / null / '' / 非数字 —— 直接算读不到（现状就是这样）。
+ *   2. credits 读成 0，而上次同一个账号是正数，且本次是「新出现的 0 之后马上
+ *      又有正数」——只要本次为 0 且上次为正，就当读不到。真花光到 0 的账号
+ *      极少见（余额 0 的账号上游也会拒绝服务），而这一条能挡住最常见的形态。
+ *   3. 账号 id 在上次的明细里存在、这次整个不见了 —— 沿用上次。
+ */
+function wbAccountKey (account) {
+  const id = account && typeof account.id === 'string' ? account.id : ''
+  if (id !== '') return id
+  const name = account && typeof account.accountName === 'string' ? account.accountName : ''
+  return name === '' ? '' : 'name:' + name
+}
+
+function labelOfWbAccount (account, index) {
+  const name = account && typeof account.accountName === 'string' ? account.accountName : ''
+  if (name !== '') return name
+  const id = account && typeof account.id === 'string' ? account.id : ''
+  return id !== '' ? id : '账号 ' + String(index + 1)
+}
+
 function normalizeSources(value) {
   const out = Object.assign({}, SOURCES_DEFAULT)
   if (!value || typeof value !== 'object') return out
@@ -482,10 +539,17 @@ async function readBalance(ctx) {
  * plugin-internal fetches through when the Host header is a trusted listener.
  *
  * 多个 WB 账号时取**全部可读账号之和**（用户 m09409）：以前只取 selected/第一个，
- * 有多个号就会少算。无法读出积分的账号跳过并计数，但至少有一个可读才算成功。
- * Returns `{ value, account, accounts }` or throws with err.code 'wb_unavailable'.
+ * 有多个号就会少算。
+ *
+ * 读不到的账号不再「跳过就当没有」，而是**沿用上次读到的那个账号的值**（用户
+ * m17435）：账号掉线时上游直接不返回该账号的 credits，跳过就等于把它的余额当成
+ * 花光了，图上那条线会凭空掉一半、重新登录又凭空涨回来。判据见 wbAccountKey /
+ * resolveWbAccounts。就绪条件是「至少有一个账号能给出数（本机读到的或沿用的）」。
+ *
+ * Returns `{ value, account, accounts, remembered, stale }` or throws with
+ * err.code 'wb_unavailable'.
  */
-async function readWbCredits(ctx) {
+async function readWbCredits(ctx, remembered = []) {
   const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
   if (!webServer || typeof webServer.getOrigin !== 'function') {
     const err = new Error('webServer 服务不可用')
@@ -538,16 +602,74 @@ async function readWbCredits(ctx) {
     if (credits && typeof credits === 'object' && numeric(credits.total) !== null) return Number(credits.total)
     return null
   }
-  const readable = []
-  for (const account of accounts) {
-    const value = creditTotal(account)
-    if (value === null) continue
-    readable.push({
-      name: String(account.accountName || account.id || '未命名'),
-      value: Number(Number(value).toFixed(6)),
-      selected: account.selected === true,
-    })
+  // 上一次读到的账号明细（跨进程：settings.json 里的 wbAccounts）。
+  const previous = new Map()
+  for (const entry of Array.isArray(remembered) ? remembered : []) {
+    const key = entry && entry.id ? entry.id : entry && entry.name ? 'name:' + entry.name : ''
+    if (key !== '') previous.set(key, entry)
   }
+
+  const readable = []
+  const rememberedNow = []
+  const seenKeys = new Set()
+  const at = new Date().toISOString()
+
+  accounts.forEach((account, index) => {
+    const key = wbAccountKey(account)
+    if (key !== '') seenKeys.add(key)
+    const name = labelOfWbAccount(account, index)
+    const live = creditTotal(account)
+    const before = key === '' ? undefined : previous.get(key)
+    const previousValue = before && numeric(before.value) !== null ? Number(before.value) : null
+    const selected = account.selected === true
+
+    // 本次读不到（字段缺失 / 非数字），或读成了 0 但上次是正数 → 沿用上次。
+    const missing = live === null
+    const collapsed = live !== null && Number(live) === 0 && previousValue !== null && previousValue > 0
+    if (missing || collapsed) {
+      if (previousValue !== null) {
+        const carriedAt = before && typeof before.at === 'string' && before.at !== '' ? before.at : at
+        const carried = {
+          id: key.startsWith('name:') ? '' : key,
+          name,
+          value: Number(previousValue.toFixed(6)),
+          selected,
+          remembered: true,
+          at: carriedAt,
+        }
+        readable.push(carried)
+        rememberedNow.push({ id: carried.id, name, value: carried.value, at: carriedAt })
+      }
+      return
+    }
+    readable.push({
+      id: key.startsWith('name:') ? '' : key,
+      name,
+      value: Number(Number(live).toFixed(6)),
+      selected,
+      remembered: false,
+      at,
+    })
+  })
+
+  // 这次整个没出现的账号（上游把它从列表里摘掉了）同样沿用上次读数。
+  for (const [key, entry] of previous) {
+    if (seenKeys.has(key)) continue
+    const value = numeric(entry.value)
+    if (value === null) continue
+    const carriedAt = typeof entry.at === 'string' && entry.at !== '' ? entry.at : at
+    const carried = {
+      id: entry.id || '',
+      name: entry.name || '账号',
+      value: Number(Number(value).toFixed(6)),
+      selected: false,
+      remembered: true,
+      at: carriedAt,
+    }
+    readable.push(carried)
+    rememberedNow.push({ id: carried.id, name: carried.name, value: carried.value, at: carriedAt })
+  }
+
   if (readable.length === 0) {
     const err = new Error('WorkBuddy 响应里没有可读的积分账户')
     err.code = 'wb_unavailable'
@@ -559,6 +681,10 @@ async function readWbCredits(ctx) {
     value: Number(total.toFixed(6)),
     account: readable.map((item) => item.name).join(' + '),
     accounts: readable,
+    // 面板/排障用：这次哪几个账号是沿用上次读数（[{id,name,value,at}]）。
+    remembered: rememberedNow,
+    stale: rememberedNow.length > 0,
+    snapshot: readable.map((item) => ({ id: item.id || '', name: item.name, value: item.value, at: item.at || at })),
     source: 'wb',
   }
 }
@@ -1382,6 +1508,19 @@ export function apply(ctx, _config) {
    * （真机上表现为面板「日 Tokens」莫名翻倍）。所以每次采样前都从 settings.json
    * 重新读一次，取两者较大值。
    */
+  /**
+   * 上次读到的 WB 账号明细，跨进程读同一份 settings.json —— 理由是账号掉线可能
+   * 发生在任何一次重启之后，只信内存的话第一次采样就没有可沿用的值。
+   */
+  function readPersistedWbAccounts() {
+    try {
+      const parsed = JSON.parse(fsSync.readFileSync(SETTINGS_PATH, 'utf8'))
+      return normalizeWbAccounts(parsed && parsed.wbAccounts)
+    } catch {
+      return []
+    }
+  }
+
   function readPersistedBaseline() {
     try {
       const parsed = JSON.parse(fsSync.readFileSync(SETTINGS_PATH, 'utf8'))
@@ -1403,6 +1542,9 @@ export function apply(ctx, _config) {
             colorMode: state.colorMode,
             intervalMinutes: state.intervalMinutes,
             utBaseline: state.utBaseline,
+            // 上次读到的 WB 账号明细：账号掉线时用来沿用上次读数（用户 m17435）。
+            // 只放本机 settings.json，不写进 CSV 头（它不是要随表搬走的东西）。
+            wbAccounts: state.lastWbSnapshot,
             sources: state.sources,
             scales: state.scales,
             // 卡券编号/子账号不是密钥，但同样只有用户自己填，默认留空。
@@ -1508,6 +1650,10 @@ export function apply(ctx, _config) {
     lastWbError: null,
     // 最近一次 wb 采样是哪些账号相加得到的（[{name,value,selected}]）
     lastWbAccounts: null,
+    // 上次读到的 WB 账号明细（[{id,name,value,at}]），掉线沿用就靠它。
+    lastWbSnapshot: normalizeWbAccounts(saved && saved.wbAccounts),
+    // 最近一次 wb 采样里沿用了几次上次读数、分别是谁
+    lastWbRemembered: [],
     lastAliyunOk: null,
     lastAliyunError: null,
     // ut：最近一次汇总了多少个会话日志、缓存命中了几个
@@ -1606,6 +1752,9 @@ export function apply(ctx, _config) {
       state.nextSampleAt = new Date(Date.now() + intervalMs()).toISOString()
       // ut 的基线要等这一行真的落盘后才推进（见下面的 landed 判断）。
       let utBaselineNext = null
+      // WB 的账号明细同理：只有这一行真的写进去了才更新，否则跳过的一分钟会污染记忆。
+      let wbSnapshotNext = null
+      let wbRememberedNext = []
       try {
         if (trigger !== 'manual' && (await recentlySampled(key))) {
           return { ok: true, skipped: true, reason: 'fresh', kind: key, trigger: trigger || null }
@@ -1614,10 +1763,17 @@ export function apply(ctx, _config) {
         let sourceName = key
         let accountBreakdown = null
         if (key === KIND_WB) {
-          const source = await readWbCredits(ctx)
+          // 沿用的基准取「内存」与「settings.json 里最新的」两者之一：多开 DSH 时
+          // 别的窗口可能刚写过更完整的一份账号明细。
+          const persistedAccounts = readPersistedWbAccounts()
+          const memoryAccounts = normalizeWbAccounts(state.lastWbSnapshot)
+          const rememberedAccounts = persistedAccounts.length >= memoryAccounts.length ? persistedAccounts : memoryAccounts
+          const source = await readWbCredits(ctx, rememberedAccounts)
           raw = source.value
           sourceName = source.source || key
           accountBreakdown = source.accounts || null
+          wbSnapshotNext = source.snapshot || null
+          wbRememberedNext = source.remembered || []
         } else if (key === KIND_ALIYUN) {
           // 阿里云这一路现读凭据库里的 AK，失败原因（没配/没权限/查不到券）各自成码。
           const creds = await aliyunCredentials()
@@ -1684,6 +1840,11 @@ export function apply(ctx, _config) {
           state.lastWbError = null
           // 面板/排障用：这次 wb 行是几个账号相加得来的。
           state.lastWbAccounts = accountBreakdown
+          state.lastWbRemembered = wbRememberedNext
+          if (landed && wbSnapshotNext && wbSnapshotNext.length > 0) {
+            state.lastWbSnapshot = wbSnapshotNext
+            saveSettings()
+          }
         } else if (key === KIND_ALIYUN) {
           state.lastAliyunOk = true
           state.lastAliyunError = null
@@ -1707,6 +1868,7 @@ export function apply(ctx, _config) {
         if (key === KIND_WB) {
           state.lastWbOk = false
           state.lastWbError = messageOf(err)
+          state.lastWbRemembered = []
           return fail('wb_sample_failed', state.lastWbError || 'WorkBuddy 积分采样失败')
         }
         if (key === KIND_ALIYUN) {
@@ -1898,6 +2060,9 @@ export function apply(ctx, _config) {
       lastWbError: state.lastWbError,
       wbAccounts: state.lastWbAccounts,
       wbAccountCount: Array.isArray(state.lastWbAccounts) ? state.lastWbAccounts.length : 0,
+      // 这次有几个账号是「读不到、沿用上次读数」（用户 m17435）。
+      wbRemembered: state.lastWbRemembered,
+      wbRememberedCount: Array.isArray(state.lastWbRemembered) ? state.lastWbRemembered.length : 0,
       lastAliyunOk: state.lastAliyunOk,
       lastAliyunError: state.lastAliyunError,
       lastUtOk: state.lastUtOk,

@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
       zh: {
         nav: '谷谷股',
         brand: '谷谷股',
-        titleSuffix: 'v1.24.6 · 自用小账本',
+        titleSuffix: 'v1.24.7 · 自用小账本',
         // 折叠配置块
         configTitle: '配置',
         configToggleAria: '展开或收起配置',
@@ -79,6 +79,7 @@ window.__ModuleLoader__.load({
         balance: 'DS余额',
         wbBalance: 'WB积分',
         wbAccountsSum: ' 个账号合计',
+        wbRemembered: '个账号沿用上次读数',
         lastSample: '最近采样',
         nextSample: '下次采样',
         points: '记录条数',
@@ -111,7 +112,7 @@ window.__ModuleLoader__.load({
       en: {
         nav: 'Gugu Stock',
         brand: 'Gugu Stock',
-        titleSuffix: 'v1.24.6 · Personal ledger',
+        titleSuffix: 'v1.24.7 · Personal ledger',
         // Collapsible settings block
         configTitle: 'Settings',
         configToggleAria: 'Expand or collapse settings',
@@ -181,6 +182,7 @@ window.__ModuleLoader__.load({
         balance: 'DS balance',
         wbBalance: 'WB credits',
         wbAccountsSum: ' accounts summed',
+        wbRemembered: 'accounts kept from the last reading',
         lastSample: 'Last sample',
         nextSample: 'Next sample',
         points: 'Rows',
@@ -1186,8 +1188,25 @@ window.__ModuleLoader__.load({
       // 多个 WB 账号时写清楚这个数是加总来的（v1.18.4，用户 m09409）。
       const wbAccountCount = data && typeof data.wbAccountCount === 'number' ? data.wbAccountCount : 0
       const latestWbTime = data && data.latestWbTime ? data.latestWbTime : t('never')
-      const latestWbSub =
-        wbAccountCount > 1 ? String(wbAccountCount) + t('wbAccountsSum') + ' · ' + latestWbTime : latestWbTime
+      // 有账号掉线、沿用上次读数时把这件事写在副标题里（v1.24.7，用户 m17435）：
+      // 否则面板上的 WB 数字看起来和平时一样，用户不知道其中一个号没读到。
+      const wbRememberedCount =
+        data && typeof data.wbRememberedCount === 'number' ? data.wbRememberedCount : 0
+      const wbRememberedNames =
+        data && Array.isArray(data.wbRemembered)
+          ? data.wbRemembered.map((item) => (item && item.name ? item.name : '')).filter(Boolean)
+          : []
+      const wbRememberedNote =
+        wbRememberedCount > 0
+          ? String(wbRememberedCount) +
+            t('wbRemembered') +
+            (wbRememberedNames.length > 0 ? '（' + wbRememberedNames.join(' + ') + '）' : '')
+          : ''
+      const latestWbSubParts = []
+      if (wbAccountCount > 1) latestWbSubParts.push(String(wbAccountCount) + t('wbAccountsSum'))
+      if (wbRememberedNote !== '') latestWbSubParts.push(wbRememberedNote)
+      latestWbSubParts.push(latestWbTime)
+      const latestWbSub = latestWbSubParts.join(' · ')
       const latestAliyun = data ? data.latestAliyun : null
       const latestAliyunSub = data && data.latestAliyunTime ? data.latestAliyunTime : t('never')
       const latestUt = data ? data.latestUt : null

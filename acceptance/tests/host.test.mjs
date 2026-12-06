@@ -204,8 +204,8 @@ test('several WorkBuddy accounts are summed into one wb row', async () => {
     res.end(
       JSON.stringify({
         accounts: [
-          { id: 'a', accountName: '淘淘', selected: true, credits: 845.5 },
-          { id: 'b', accountName: '小号', credits: { total: 154.5 } },
+          { id: 'a', accountName: '账号甲', selected: true, credits: 845.5 },
+          { id: 'b', accountName: '账号乙', credits: { total: 154.5 } },
           { id: 'c', accountName: '坏号', credits: null },
         ],
       }),
@@ -258,8 +258,157 @@ test('several WorkBuddy accounts are summed into one wb row', async () => {
   assert.equal(state.json.wbAccountCount, 2, 'the unreadable account is left out of the breakdown')
   assert.deepEqual(
     state.json.wbAccounts.map((item) => item.name),
-    ['淘淘', '小号'],
+    ['账号甲', '账号乙'],
   )
+})
+
+test('a WorkBuddy account that goes offline keeps its last reading instead of collapsing to zero', async () => {
+  const http = await import('node:http')
+  const csv = await import(new URL('file://' + PLUGIN.replace(/\\/g, '/') + '/lib/csv.js').href)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gugu-host-wbdrop-'))
+  // 上次真正读到的两个账号（settings.json 是插件重启后唯一的记忆来源）。
+  await fs.writeFile(
+    path.join(dir, 'settings.json'),
+    JSON.stringify(
+      {
+        wbPercent: 4.8,
+        wbAccounts: [
+          { id: 'a', name: '账号甲', value: 800, at: '2026-12-04T12:00:00.000Z' },
+          { id: 'b', name: '账号乙', value: 200, at: '2026-12-04T12:00:00.000Z' },
+        ],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  )
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json')
+    // 「账号乙」掉线：上游凭据失效时整条 credits 被省略（不是 0）。
+    res.end(
+      JSON.stringify({
+        accounts: [
+          { id: 'a', accountName: '账号甲', selected: true, credits: 750 },
+          { id: 'b', accountName: '账号乙' },
+        ],
+      }),
+    )
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const mod = await freshModule(dir)
+  const routes = []
+  const sources = (name) => {
+    if (name === 'deepseekAccount') {
+      return {
+        getState: () => ({ userId: 'test' }),
+        getBalance: async () => ({ status: 'ready', value: [{ currency: 'CNY', balance: 12.5 }], bonusWallets: [] }),
+      }
+    }
+    if (name === 'webServer') return { getOrigin: () => `http://127.0.0.1:${port}` }
+    return undefined
+  }
+  const dispose = mod.apply(
+    {
+      effect: (fn) => fn(),
+      get: sources,
+      webServer: {
+        getOrigin: () => `http://127.0.0.1:${port}`,
+        register(route) {
+          routes.push(route)
+          return () => {}
+        },
+      },
+      connection: { requestRejection: () => undefined },
+    },
+    undefined,
+  )
+  dispose()
+  const result = await request(routes, 'POST', '/gugu-stock/api/sample')
+  await new Promise((resolve) => server.close(resolve))
+
+  assert.equal(result.status, 200)
+  const wb = result.json.records.find((record) => record.kind === 'wb')
+  assert.ok(wb, 'the wb series was recorded')
+  assert.equal(wb.value, 950, '750 read now + 200 remembered: the offline account is not treated as zero')
+
+  const state = (await request(routes, 'GET', '/gugu-stock/api/state')).json
+  assert.equal(state.wbAccountCount, 2, 'the offline account still counts as a source')
+  assert.deepEqual(
+    state.wbAccounts.map((item) => item.name).sort(),
+    ['账号乙', '账号甲'],
+  )
+  const remembered = state.wbRemembered.find((item) => item.name === '账号乙')
+  assert.ok(remembered, 'the panel can see which account was carried over')
+  assert.equal(remembered.value, 200, "the carried-over value is the previous reading")
+  assert.equal(remembered.at, '2026-12-04T12:00:00.000Z', 'the timestamp stays the one actually read')
+
+  // 记住的是「这次读到的」，下次账号乙回来前继续沿用同一个值。
+  const saved = JSON.parse(await fs.readFile(path.join(dir, 'settings.json'), 'utf8'))
+  assert.equal(saved.wbAccounts.length, 2)
+  assert.equal(saved.wbAccounts.find((item) => item.id === 'b').value, 200)
+  assert.equal(saved.wbAccounts.find((item) => item.id === 'a').value, 750)
+})
+
+test('a WorkBuddy account reporting zero while it had a balance is treated as unreadable', async () => {
+  const http = await import('node:http')
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gugu-host-wbzero-'))
+  await fs.writeFile(
+    path.join(dir, 'settings.json'),
+    JSON.stringify(
+      {
+        wbPercent: 4.8,
+        wbAccounts: [{ id: 'a', name: '账号甲', value: 900, at: '2026-12-04T12:00:00.000Z' }],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  )
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json')
+    // 掉线账号被上游记成 0 分（本地登录态丢了，但账号还在列表里）。
+    res.end(JSON.stringify({ accounts: [{ id: 'a', accountName: '账号甲', selected: true, credits: 0 }] }))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const mod = await freshModule(dir)
+  const routes = []
+  const sources = (name) => {
+    if (name === 'deepseekAccount') {
+      return {
+        getState: () => ({ userId: 'test' }),
+        getBalance: async () => ({ status: 'ready', value: [{ currency: 'CNY', balance: 12.5 }], bonusWallets: [] }),
+      }
+    }
+    if (name === 'webServer') return { getOrigin: () => `http://127.0.0.1:${port}` }
+    return undefined
+  }
+  const dispose = mod.apply(
+    {
+      effect: (fn) => fn(),
+      get: sources,
+      webServer: {
+        getOrigin: () => `http://127.0.0.1:${port}`,
+        register(route) {
+          routes.push(route)
+          return () => {}
+        },
+      },
+      connection: { requestRejection: () => undefined },
+    },
+    undefined,
+  )
+  dispose()
+  const result = await request(routes, 'POST', '/gugu-stock/api/sample')
+  await new Promise((resolve) => server.close(resolve))
+
+  assert.equal(result.status, 200)
+  const wb = result.json.records.find((record) => record.kind === 'wb')
+  assert.equal(wb.value, 900, 'a zero that contradicts the last reading is not a real balance')
+  const state = (await request(routes, 'GET', '/gugu-stock/api/state')).json
+  assert.equal(state.wbRemembered.length, 1)
+  assert.equal(state.wbRemembered[0].value, 900)
 })
 
 test('a sample with no readable balance source still reports the failure and writes only ut', async () => {

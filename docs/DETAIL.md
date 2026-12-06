@@ -1,4 +1,4 @@
-# 谷谷股 v1.24.6 · 自用小账本（dsh-gugu-stock）
+# 谷谷股 v1.24.7 · 自用小账本（dsh-gugu-stock）
 
 ## 版本号规则（用户指定，m04960）
 
@@ -9,7 +9,7 @@
 ## 面板外观（v1.16）
 
 - **没有顶部 Intro**：设置页/侧栏面板的说明行来自 locale 的 `meta.description`，v1.9 起置为空串，面板顶部只有卡片。
-- **标题两段式**：`谷谷股`（19px / 800）与 `v1.24.6 · 自用小账本`（12.5px / 500 / 次要色）共用一行基线，窗口变窄时自动换行。
+- **标题两段式**：`谷谷股`（19px / 800）与 `v1.24.7 · 自用小账本`（12.5px / 500 / 次要色）共用一行基线，窗口变窄时自动换行。
 把 DeepSeek 充值余额、WorkBuddy 积分和阿里云卡券余额变成三条可以回看的曲线：DSH 开着时每 15 分钟各采样一次（DS 总余额 = 充值 + 赠金；WB 积分 = 当前账号剩余积分；阿里云卡券 = 指定代金券的剩余余额，默认关闭），写进同一份 CSV；设置 → 谷谷股（或左侧栏谷谷股图标）里可以打开 CSV、立刻采样、用 Python 画折线图 / 花费柱状图。
 
 ## 数据
@@ -30,7 +30,7 @@
 
 - 插件激活时若最新一行早于 5 分钟，立即补一次采样；此后每 15 分钟一次
 - DS 余额来源：优先 `DEEPSEEK_API_KEY`（`https://api.deepseek.com/user/balance` 的 `total_balance`），否则走 DSH 已登录账号的钱包合计（充值钱包 + 赠金钱包）
-- WB 积分来源：本机 `dsh-connect-workbuddy` 的 loopback 路由 `GET /plugins/dsh-connect-workbuddy/account-credits`（不带 Origin 头），取 `accounts[].credits`（数字或 `{ total }` 两种形状都认）。**多个 WB 账号时取全部可读账号之和**（v1.18.4 起；以前只取 `selected`，多号会漏算），读不出积分的账号跳过；一个都读不到才记 `lastWbError`，不影响 DS 采样。`/state` 里额外回 `wbAccounts`（`[{name,value,selected}]`）与 `wbAccountCount`，面板在 WB 卡片下写「N 个账号合计」
+- WB 积分来源：本机 `dsh-connect-workbuddy` 的 loopback 路由 `GET /plugins/dsh-connect-workbuddy/account-credits`（不带 Origin 头），取 `accounts[].credits`（数字或 `{ total }` 两种形状都认）。**多个 WB 账号时取全部可读账号之和**（v1.18.4 起；以前只取 `selected`，多号会漏算）。**读不到积分的账号不再「跳过就当没有」，而是沿用上次读数**（v1.24.7，用户 m17435）：WB 的两个账号是两个独立信源，跟 Tokens 把每个会话当独立信源同理——某个账号掉线时上游会直接不返回它的 `credits`（`dsh-connect-workbuddy` 的 `fetchCredits().catch(() => void 0)` 把整条字段抹掉），旧逻辑跳过就等于把它的余额当成花光了，图上那条线凭空掉一半、重新登录又凭空涨回来，花费柱状图还会多出一根假柱子。现在的判据是：`credits` 缺失/非数字，或读成 `0` 而上次是正数，或这个账号整个从列表消失 → 沿用 `settings.json` 里 `wbAccounts` 记下的上次读数（保留上次真正读到的 `at`），并在 `/state` 的 `wbRemembered` 里标出来。只有一行真的落进 CSV 才推进这份记忆（被同分钟去重跳过时不推进，避免污染）。一个账号都读不出（且没有可沿用的）才记 `lastWbError`，不影响 DS 采样。`/state` 里额外回 `wbAccounts`（`[{name,value,selected,remembered}]`）、`wbAccountCount`，以及 `wbRemembered` / `wbRememberedCount`（这次哪几个账号是沿用上次读数），面板在 WB 卡片下写「N 个账号合计」
 - Tokens 消耗来源（`ut`，v1.19）：扫 `%USERPROFILE%\.dsh\sessions\*\*\session.v4.jsonl.zstd`（**含已归档会话**——归档只是从列表里隐藏，日志还在原处），把这些日志里 `assistant/message` 的 `data.usage` 按 `(turn, step)` 去重后加总（`inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens`），得到**整机累计 tokens** 写一行 `ut`。日志是**多帧 zstd 追加**的，Node 的 `zstdDecompressSync` 一次只吐首帧，所以 `lib/tokens.js` 先扫帧魔数 `28 b5 2f fd` 再逐帧解压拼接；每个会话的 total 按 `{size, mtimeMs}` 缓存在 `.token-cache.json`，全机 139 个会话首次约 1.8 秒、之后约 14 毫秒，不需要任何凭据或手动输入
 - 各路采样并行取数，但**写 CSV 串行**（读 → 合并 → 原子写 排队），避免后写覆盖先写
 - 余额两条路都失败时不写脏数据，只在界面上报原因；`ut` 不依赖凭据，余额全挂时它照样落一行，所以 `/sample` 的 `ok` 以「有没有写进任何一行」为准
@@ -221,9 +221,10 @@ DSH Go 通过 `ds-harness-remote` 中转连到这台电脑时，网页插件界�
 - **每条 CSV 记录都是一个节点**：`build_total()` 不再按日把消耗聚合成一个点，而是逐条记录生成节点——余额型 x = `日期序号 + day_fraction(时间)`（同一天多条按时间均匀铺开），value 是运行累计；ut 用 `ut_day_info()["points"]` 的日内累计叠加全局累计。连线用全部节点（`ax.plot`），但**只有每天最后一条节点画可见 marker 与数字**（`dailyLast`），与余额折线图的口径一致。
 - **累计数值口径不变**：余额型仍只把「窗口内发生的下降」计入累计（涨上去的充值不计），`sample60`/`sample70` 的 DS 累计都与旧按日聚合一致（590.03946）；只画窗口起的消耗，窗口之前的下降不算。
 - **三条余额型累计线在每日末点标数值**：DS 的数字在点上方（+9），WB 在点下方（-26 / -40 两档按横向拥挤度错开），阿里云在点上方（+9 / +22 两档）——三条线各自占一条带，同一天不会互相压住。
-- **Tokens 的每日累加数值画在横轴下方**（v1.24.6 恢复）：ut 是亿级面积图，数字不标在面积上（会糊成一片），而是和余额折线图一样走 `ut_axis_items()` + `draw_ut_axis_labels()`，每天一个紫色粗粒度中文单位（`9千万`、`1亿1千万`…），放在横轴下方、日期标签上方，相邻两档错位。画布底部仍保留一行紫色总量 `Tokens消耗总量 · X亿Y千万`（v1.22.2 起就有）。
+- **Tokens 的每日累加数值画在横轴下方**（v1.24.7 恢复）：ut 是亿级面积图，数字不标在面积上（会糊成一片），而是和余额折线图一样走 `ut_axis_items()` + `draw_ut_axis_labels()`，每天一个紫色粗粒度中文单位（`9千万`、`1亿1千万`…），放在横轴下方、日期标签上方，相邻两档错位。画布底部仍保留一行紫色总量 `Tokens消耗总量 · X亿Y千万`（v1.22.2 起就有）。
   - v1.24.5 改写 `build_total()` 时，ut 分支曾只画面积就 `continue`，漏掉 `ut_below.extend(ut_axis_items(...))`，整排每日数值消失；v1.24.6 用 `line["dailyLast"]`（每日末点）重新把每天一个累加数值挂回横轴下方。
 - 数值来源：`build_total()` 的每个点带 `text` 字段（ut 走 `token_label()` 粗粒度中文单位，余额型走 `label_text()` 整数）；渲染在 `render()` 的 `if kind == "total":` 块里，从 `line["dailyLast"]` 取每日末点用 `ax.annotate`，拥挤时旋转 45°。
+
 ## 采样间隔设置（v1.23.3）
 
 设置面板新增「④ 采样间隔」：默认 15 分钟，可设 1–1440 分钟，改动立即生效并写入
@@ -249,7 +250,7 @@ DSH Go 通过 `ds-harness-remote` 中转连到这台电脑时，网页插件界�
 - 不写进表里的只有两样：`utBaseline`（本机 token 累计基线，换机必须重来）与 `.token-cache.json`（会话日志的派生缓存）。
 - 设置面板「① 打开文件」右侧新增「导入 csv 文件」：选一张表 → 整份替换数据 → 表里的设置一起生效 → token 基线归零。导入前会先把旧表备份成 `balances-v2.csv.bak-before-import-<ts>`。
 
-## 设置面板排版重做（v1.24.6）
+## 设置面板排版重做（v1.24.4）
 
 - **板块标题放大**：`S.configGroupTitle` 从 12px / 次要色提到 **15px / 700 / 主文字色**，四个板块标题一眼能和正文分开。
 - **序号与标题分开**：`①②③④` 不再是拼在字符串里的 `'① 打开文件'`，而是单独的 `span`（`S.configGroupIndex`），两段之间用 flex `gap: 8px` 撑开——比在字符串里塞空格可靠，不受字体宽度影响。

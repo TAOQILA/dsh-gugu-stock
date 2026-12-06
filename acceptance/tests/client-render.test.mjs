@@ -356,11 +356,11 @@ test('the chart card offers a save-to-desktop button that names the right varian
   assert.match(source, /t\('savedTo'\)/, 'no confirmation after saving')
 })
 
-test('the panel title carries v1.24.6 and makes the brand bigger and bolder', () => {
+test('the panel title carries v1.24.7 and makes the brand bigger and bolder', () => {
   const { html, source } = collapsedPanel()
   assert.ok(html.includes('谷谷股'), 'panel title should start with the brand')
-  assert.ok(html.includes('v1.24.6 · 自用小账本'), 'panel title should carry v1.24.6')
-  assert.ok(source.includes("v1.24.6 · Personal ledger"), 'English title should also carry v1.24.6')
+  assert.ok(html.includes('v1.24.7 · 自用小账本'), 'panel title should carry v1.24.7')
+  assert.ok(source.includes("v1.24.7 · Personal ledger"), 'English title should also carry v1.24.7')
   // 品牌名单独一个 span，字号比后缀大、字重比后缀粗（m04735 ③）。
   assert.match(source, /brand:\s*\{\s*\n\s*fontSize:\s*'19px',\s*\n\s*fontWeight:\s*800/, 'brand style should be 19px / weight 800')
   assert.match(source, /titleSuffix:\s*\{\s*\n\s*fontSize:\s*'12\.5px',\s*\n\s*fontWeight:\s*500/, 'suffix style should be 12.5px / weight 500')
@@ -418,7 +418,7 @@ test('expanding the settings block reveals the three required sections', () => {
   const toggle = expanded.buttons.find((button) => button.props['aria-controls'] === 'gugu-stock-config-body')
   assert.ok(toggle, 'collapsible settings toggle missing')
   assert.equal(toggle.props['aria-expanded'], 'true', 'seeded open state should expand the block')
-  // 序号与标题是两个 span，靠 flex gap 分隔（v1.24.6 起标题字号提到 15px）。
+  // 序号与标题是两个 span，靠 flex gap 分隔（v1.24.4 起标题字号提到 15px）。
   for (const [index, title] of [['①', '打开文件'], ['②', '数据源配置'], ['③', '缩放'], ['④', '采样间隔']]) {
     assert.ok(expanded.html.includes(index), 'expanded settings block is missing index ' + index)
     assert.ok(expanded.html.includes(title), 'expanded settings block is missing ' + title)
@@ -459,7 +459,7 @@ test('the three data-source switches expose their labels and checked state', () 
 })
 
 test('the Aliyun credential fields start empty and never echo the secret', () => {
-  // v1.24.6 起阿里云整块只在数据源打开时渲染，所以这里显式把它打开。
+  // v1.24.4 起阿里云整块只在数据源打开时渲染，所以这里显式把它打开。
   const { textInputs, passwordInputs, source } = renderPanel({ configOpen: true, sources: { aliyun: true } })
   assert.equal(textInputs.length, 3, 'expected sub-account, coupon ID and AccessKey ID text inputs')
   assert.equal(passwordInputs.length, 1, 'expected exactly one secret input')

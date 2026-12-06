@@ -1,4 +1,4 @@
-# Gugu Stock v1.24.6 · Personal ledger (dsh-gugu-stock)
+# Gugu Stock v1.24.7 · Personal ledger (dsh-gugu-stock)
 
 A DeepSeek Harness plugin that keeps one local CSV of "money balances" and draws
 the balance line chart and the spend bar chart from it, in Python, on demand.
@@ -51,8 +51,16 @@ the balance line chart and the spend bar chart from it, in Python, on demand.
   `GET /plugins/dsh-connect-workbuddy/account-credits`. **When that route lists
   several accounts, they are summed** (since v1.18.4 — earlier builds used only
   the account whose `selected` is `true`, which under-counted multi-account
-  setups). Accounts whose `credits` is `null` or missing are skipped rather than
-  counted as 0; `/state` also exposes `wbAccounts` and `wbAccountCount`.
+  setups). **An account whose `credits` cannot be read keeps its previous
+  reading instead of counting as 0** (v1.24.7): the two WorkBuddy accounts are two
+  independent sources, the same way Tokens treats every session as its own source.
+  When an account goes offline, `dsh-connect-workbuddy` drops the `credits` field
+  entirely (`fetchCredits().catch(() => void 0)`), and skipping it used to make
+  the WB line fall by half and jump back the next day. The plugin now carries the
+  last good value (persisted in `settings.json` as `wbAccounts`, with its original
+  timestamp) whenever a field is missing, reads 0 while it was positive before, or
+  the account disappears from the list, and reports it in `/state` as
+  `wbRemembered`; `/state` also exposes `wbAccounts` and `wbAccountCount`.
 - Aliyun coupon balance is opt-in and off by default (needs a cookie configured in
   the settings page).
 - A failing source only sets `lastWbError` / `lastAliyunError`; the other sources
@@ -154,12 +162,13 @@ WorkBuddy accounts only ever recorded one of them in the CSV.
 Now every readable account is added up:
 
 - `credits` may be a number or a `{ total }` object; both count.
-- An account whose `credits` is `null` or absent is skipped — `numeric(null)` is
+- An account whose `credits` is `null`, absent, or suddenly `0` while it held a
+  positive balance is carried over from the last good reading — `numeric(null)` is
   `0`, which would otherwise be added silently to the total and the breakdown.
 - At least one readable account is required; only then is the sample a success.
-- `/state` exposes `wbAccounts` (`[{name, value, selected}]`) and
-  `wbAccountCount`; the panel prints "2 accounts summed · <time>" under the WB
-  card when there is more than one.
+- `/state` exposes `wbAccounts` (`[{name, value, selected, remembered}]`),
+  `wbAccountCount`, and `wbRemembered` / `wbRememberedCount`; the panel prints
+  "2 accounts summed · <time>" under the WB card when there is more than one.
 
 The CSV shape does not change: still one `time,wb,total` row per sample.
 
