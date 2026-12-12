@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
         aliyunSubAccount: '阿里云子账号',
         aliyunSubAccountHint: 'gugu-readonly@<账号ID>.onaliyun.com',
         aliyunCouponId: '阿里云卡券编号',
-        aliyunCouponHint: '纯数字，例如 123456789012',
+        aliyunCouponHint: '纯数字，例如 935464120183',
         accessKeyId: '阿里云 AccessKey ID',
         accessKeyIdHint: 'LTAI...',
         accessKeySecret: '阿里云 AccessKey Secret',
@@ -80,6 +80,16 @@ window.__ModuleLoader__.load({
         wbBalance: 'WB积分',
         wbAccountsSum: ' 个账号合计',
         wbRemembered: '个账号沿用上次读数',
+        wbRetired: '个账号已退役',
+        wbRetireSection: '已删掉的 WB 账号',
+        wbRetireHint:
+          '在上游删掉一个 WB 账号后，折线会掉到只剩现存账号的水平；在这里点一下，这一下跌就不会被算成消费。',
+        wbRetireButton: '标记为已删除',
+        wbRetireEmpty: '没有需要处理的账号。',
+        wbRetireDone: '已退役，掉下去的那一截不计入消费',
+        wbRetireConfirm:
+          '确认把「{name}」标记为已删除？折线会掉到现存账号的合计，这一下跌不会计入消费。',
+        wbRetireRestore: '恢复',
         lastSample: '最近采样',
         nextSample: '下次采样',
         points: '记录条数',
@@ -151,7 +161,7 @@ window.__ModuleLoader__.load({
         aliyunSubAccount: 'Aliyun sub-account',
         aliyunSubAccountHint: 'gugu-readonly@<account-id>.onaliyun.com',
         aliyunCouponId: 'Aliyun coupon ID',
-        aliyunCouponHint: 'Numeric, e.g. 123456789012',
+        aliyunCouponHint: 'Numeric, e.g. 935464120183',
         accessKeyId: 'Aliyun AccessKey ID',
         accessKeyIdHint: 'LTAI...',
         accessKeySecret: 'Aliyun AccessKey Secret',
@@ -183,6 +193,16 @@ window.__ModuleLoader__.load({
         wbBalance: 'WB credits',
         wbAccountsSum: ' accounts summed',
         wbRemembered: 'accounts kept from the last reading',
+        wbRetired: 'retired',
+        wbRetireSection: 'Deleted WB accounts',
+        wbRetireHint:
+          'After you delete a WB account upstream, the line should drop to what is left — mark it here so that drop is not counted as spending.',
+        wbRetireButton: 'Mark as deleted',
+        wbRetireEmpty: 'Nothing to retire.',
+        wbRetireDone: 'Retired — the drop is not counted as spending',
+        wbRetireConfirm:
+          'Mark "{name}" as deleted? The line will drop to the remaining accounts and that drop will not be counted as spending.',
+        wbRetireRestore: 'Restore',
         lastSample: 'Last sample',
         nextSample: 'Next sample',
         points: 'Rows',
@@ -620,6 +640,44 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-border-l1)',
       },
       configRow: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' },
+      // 退役清单（m17980）：一行一个账号，右边一个小按钮。
+      retireList: { display: 'flex', flexDirection: 'column', gap: '6px', margin: '2px 0 4px' },
+      retireRow: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '8px',
+        padding: '6px 8px',
+        borderRadius: '8px',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        border: '1px solid var(--dsw-alias-border-l1)',
+      },
+      retireName: {
+        fontSize: '12.5px',
+        color: 'var(--dsw-alias-label-primary)',
+        minWidth: 0,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      retireValue: { color: 'var(--dsw-alias-label-secondary)' },
+      retireButton: {
+        flex: 'none',
+        padding: '4px 10px',
+        borderRadius: '7px',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: '12px',
+        lineHeight: '16px',
+        cursor: 'pointer',
+      },
+      retireSectionTitle: {
+        margin: '6px 0 2px',
+        fontSize: '12px',
+        fontWeight: 600,
+        color: 'var(--dsw-alias-label-secondary)',
+      },
       fieldLabel: {
         minWidth: '64px',
         fontSize: '12.5px',
@@ -1061,6 +1119,59 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 退役 / 恢复一个 WB 账号（用户 m17980）：上游删号后折线要掉下去，
+      // 但这一下跌不能被算成消费。Host 侧会顺手补一条接缝行（第 4 列标 `seam`）。
+      const retireWb = async (account) => {
+        if (busy) return
+        const name = (account && (account.name || account.id)) || ''
+        if (!name) return
+        const ask = tf('wbRetireConfirm', { name })
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(ask)) {
+          return
+        }
+        setBusy('retire')
+        setError(null)
+        setNotice(null)
+        try {
+          const result = await call('retire-wb', {
+            method: 'POST',
+            body: JSON.stringify({ id: (account && account.id) || '', name: (account && account.name) || '' }),
+          })
+          if (alive.current) {
+            const bits = [t('wbRetireDone')]
+            if (result && result.remainder !== null && result.remainder !== undefined) {
+              bits.push(t('wbBalance') + ' ' + fmtNumber(result.remainder))
+            }
+            if (result && result.remainderError) bits.push(String(result.remainderError))
+            setNotice(bits.join(' · '))
+          }
+        } catch (err) {
+          if (alive.current) setError(err)
+        } finally {
+          if (alive.current) setBusy('')
+          await refresh()
+        }
+      }
+
+      const restoreWb = async (account) => {
+        if (busy) return
+        setBusy('retire')
+        setError(null)
+        setNotice(null)
+        try {
+          await call('restore-wb', {
+            method: 'POST',
+            body: JSON.stringify({ id: (account && account.id) || '', name: (account && account.name) || '' }),
+          })
+          if (alive.current) setNotice(t('wbRetireRestore'))
+        } catch (err) {
+          if (alive.current) setError(err)
+        } finally {
+          if (alive.current) setBusy('')
+          await refresh()
+        }
+      }
+
       /** 把用户选的 csv 整份导入（表里的设置也一起搬过来）。 */
       const importCsv = async (file) => {
         if (busy) return
@@ -1202,9 +1313,29 @@ window.__ModuleLoader__.load({
             t('wbRemembered') +
             (wbRememberedNames.length > 0 ? '（' + wbRememberedNames.join(' + ') + '）' : '')
           : ''
+      // 已经退役掉的账号：面板里给「恢复」入口（用户 m17980）。
+      const wbRetiredList = data && Array.isArray(data.wbRetired) ? data.wbRetired : []
+      // 现役账号：用于「标记为已删除」入口。只用还没退役的那些。
+      const wbActiveAccounts =
+        data && Array.isArray(data.wbAccounts)
+          ? data.wbAccounts.filter(
+              (account) =>
+                account &&
+                (account.id || account.name) &&
+                !wbRetiredList.some(
+                  (gone) =>
+                    gone &&
+                    ((account.id && gone.id && account.id === gone.id) ||
+                      (account.name && gone.name && account.name === gone.name)),
+                ),
+            )
+          : []
       const latestWbSubParts = []
       if (wbAccountCount > 1) latestWbSubParts.push(String(wbAccountCount) + t('wbAccountsSum'))
       if (wbRememberedNote !== '') latestWbSubParts.push(wbRememberedNote)
+      if (wbRetiredList.length > 0) {
+        latestWbSubParts.push(String(wbRetiredList.length) + t('wbRetired'))
+      }
       latestWbSubParts.push(latestWbTime)
       const latestWbSub = latestWbSubParts.join(' · ')
       const latestAliyun = data ? data.latestAliyun : null
@@ -1378,6 +1509,77 @@ window.__ModuleLoader__.load({
                     sources.wb
                       ? h('p', { style: S.hint }, t('wbAutoHint'))
                       : null,
+                    // 退役入口（用户 m17980）：上游删掉一个 WB 账号后，折线会掉到
+                    // 只剩现存账号的水平；点一下这里，这一下跌就不算消费。
+                    ...(sources.wb
+                      ? [
+                          h('p', { style: S.hint }, t('wbRetireHint')),
+                          wbActiveAccounts.length === 0
+                            ? h('p', { style: S.hint }, t('wbRetireEmpty'))
+                            : h(
+                                'div',
+                                { style: S.retireList },
+                                ...wbActiveAccounts.map((account) =>
+                                  h(
+                                    'div',
+                                    { key: 'active-' + (account.id || account.name), style: S.retireRow },
+                                    h(
+                                      'span',
+                                      { style: S.retireName },
+                                      account.name || account.id || '—',
+                                      h(
+                                        'span',
+                                        { style: S.retireValue },
+                                        ' ' + fmtNumber(account.value),
+                                      ),
+                                    ),
+                                    h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        style: disabled ? { ...S.retireButton, ...S.buttonDisabled } : S.retireButton,
+                                        disabled,
+                                        onClick: () => {
+                                          void retireWb(account)
+                                        },
+                                      },
+                                      t('wbRetireButton'),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          wbRetiredList.length === 0
+                            ? null
+                            : h(
+                                'div',
+                                null,
+                                h('p', { style: S.retireSectionTitle }, t('wbRetireSection')),
+                                h(
+                                  'div',
+                                  { style: S.retireList },
+                                  ...wbRetiredList.map((account) =>
+                                    h(
+                                      'div',
+                                      { key: 'retired-' + (account.id || account.name), style: S.retireRow },
+                                      h('span', { style: S.retireName }, account.name || account.id || '—'),
+                                      h(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          style: disabled ? { ...S.retireButton, ...S.buttonDisabled } : S.retireButton,
+                                          disabled,
+                                          onClick: () => {
+                                            void restoreWb(account)
+                                          },
+                                        },
+                                        t('wbRetireRestore'),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                        ]
+                      : []),
                     // 阿里云凭据与测试按钮只在这个数据源打开时展示；
                     // 但表单值保存在 state 里，关掉开关不清空已填内容。
                     ...(sources.aliyun

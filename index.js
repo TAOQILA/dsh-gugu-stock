@@ -24,6 +24,7 @@ import {
   KIND_WB,
   KIND_ALIYUN,
   KIND_UT,
+  FLAG_SEAM,
   balanceText,
   formatTimestamp,
   appendCsvRow,
@@ -183,6 +184,45 @@ function normalizeWbAccounts (value) {
     if (out.length >= WB_ACCOUNT_MAX) break
   }
   return out
+}
+
+/**
+ * 「用户主动退役的 WB 账号」清单（用户 m17980）。
+ *
+ * 退役 = 用户在上游把这个账号删了，并且明确表示「折线就该掉下去，但别把这笔
+ * 下降算成消费」。所以这里只记「哪些账号不要再沿用旧读数」，形状
+ * `[{ id, name, at }]`；真正让花费不计账的是紧接着补写的那条 `wbr` 行。
+ *
+ * key 的算法与 wbAccountKey 一致：有 id 用 id，否则用 `name:<名字>`。
+ */
+const WB_RETIRED_MAX = 32
+function normalizeWbRetired (value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  const seen = new Set()
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue
+    const id = typeof entry.id === 'string' && entry.id !== '' ? entry.id : ''
+    const name = typeof entry.name === 'string' && entry.name !== '' ? entry.name : ''
+    const key = id || (name !== '' ? 'name:' + name : '')
+    if (key === '' || seen.has(key)) continue
+    seen.add(key)
+    const at = typeof entry.at === 'string' && entry.at !== '' ? entry.at : ''
+    out.push({ id, name, at })
+    if (out.length >= WB_RETIRED_MAX) break
+  }
+  return out
+}
+
+/** 退役清单 → 判定用的 key 集合（与 readWbCredits 的 retired 参数同形）。 */
+function wbRetiredKeys (list) {
+  const keys = []
+  for (const entry of Array.isArray(list) ? list : []) {
+    if (!entry) continue
+    if (typeof entry.id === 'string' && entry.id !== '') keys.push(entry.id)
+    else if (typeof entry.name === 'string' && entry.name !== '') keys.push('name:' + entry.name)
+  }
+  return keys
 }
 
 /**
@@ -549,7 +589,7 @@ async function readBalance(ctx) {
  * Returns `{ value, account, accounts, remembered, stale }` or throws with
  * err.code 'wb_unavailable'.
  */
-async function readWbCredits(ctx, remembered = []) {
+async function readWbCredits(ctx, remembered = [], options = {}) {
   const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
   if (!webServer || typeof webServer.getOrigin !== 'function') {
     const err = new Error('webServer 服务不可用')
@@ -609,6 +649,14 @@ async function readWbCredits(ctx, remembered = []) {
     if (key !== '') previous.set(key, entry)
   }
 
+  // 用户已经「退役」掉的账号（m17980）：上游删号后不要再沿用它的上次读数，
+  // 否则折线会一直停在旧的总量上。退役只是「不再补它的余额」，不是「把它的
+  // 余额算成 0 花掉」——那道接缝由 runSample 写的 wbr 行负责。
+  const retired = new Set()
+  for (const entry of Array.isArray(options.retired) ? options.retired : []) {
+    if (typeof entry === 'string' && entry !== '') retired.add(entry)
+  }
+
   const readable = []
   const rememberedNow = []
   const seenKeys = new Set()
@@ -617,6 +665,9 @@ async function readWbCredits(ctx, remembered = []) {
   accounts.forEach((account, index) => {
     const key = wbAccountKey(account)
     if (key !== '') seenKeys.add(key)
+    // 用户主动退役的账号：整条跳过——既不加总、也不沿用旧读数。
+    // 必须先记进 seenKeys 再 return，否则下面的「整个没出现」分支会把它捡回来。
+    if (key !== '' && retired.has(key)) return
     const name = labelOfWbAccount(account, index)
     const live = creditTotal(account)
     const before = key === '' ? undefined : previous.get(key)
@@ -627,7 +678,7 @@ async function readWbCredits(ctx, remembered = []) {
     const missing = live === null
     const collapsed = live !== null && Number(live) === 0 && previousValue !== null && previousValue > 0
     if (missing || collapsed) {
-      if (previousValue !== null) {
+      if (previousValue !== null && !retired.has(key)) {
         const carriedAt = before && typeof before.at === 'string' && before.at !== '' ? before.at : at
         const carried = {
           id: key.startsWith('name:') ? '' : key,
@@ -653,8 +704,10 @@ async function readWbCredits(ctx, remembered = []) {
   })
 
   // 这次整个没出现的账号（上游把它从列表里摘掉了）同样沿用上次读数。
+  // 但用户主动退役的账号除外——那正是「我要它掉下去」的那个号。
   for (const [key, entry] of previous) {
     if (seenKeys.has(key)) continue
+    if (retired.has(key)) continue
     const value = numeric(entry.value)
     if (value === null) continue
     const carriedAt = typeof entry.at === 'string' && entry.at !== '' ? entry.at : at
@@ -1132,7 +1185,16 @@ function dailyFinals(rows, limit, kind = KIND_DS) {
 
 /** rows 先按时间升序，累计每天余额的下降幅度即为当天花费。 */
 function spendByDay(rows, limit, kind = KIND_DS) {
-  const ordered = seriesRows(rows, kind)
+  // 只取本序列的行（接缝行本身也是该序列的行，第 4 列标了 seam），
+  // 按时间戳（含秒）升序走一遍。接缝行只把 previous 挪到新基线、自身不产生
+  // 花费——否则删掉某个 WB 账号后那一大截下跌会被算成当天的消费
+  // （用户 m17980 / m19139）。
+  const ordered = (Array.isArray(rows) ? rows : [])
+    .filter((row) => row && row.kind === kind)
+    .slice()
+    // 同一秒内接缝排在普通采样之后：接缝写于「删号前最后一次采样」之后，
+    // 若反过来先挪基线，随后读到的旧值会把基线顶回去（用户 m19033）。
+    .sort((a, b) => (a.time === b.time ? (a.seam ? 1 : 0) - (b.seam ? 1 : 0) : a.time < b.time ? -1 : 1))
   const spent = new Map()
   let previous = null
   for (const row of ordered) {
@@ -1140,6 +1202,11 @@ function spendByDay(rows, limit, kind = KIND_DS) {
     const balance = Number(row.value)
     if (!date || !Number.isFinite(balance)) continue
     if (!spent.has(date)) spent.set(date, 0)
+    if (row.seam) {
+      // 基线直接挪过去，这一跌不算花掉的钱。
+      previous = balance
+      continue
+    }
     if (previous !== null && previous > balance) spent.set(date, spent.get(date) + (previous - balance))
     previous = balance
   }
@@ -1521,6 +1588,16 @@ export function apply(ctx, _config) {
     }
   }
 
+  /** 退役清单同理：跨进程读同一份 settings.json。 */
+  function readPersistedWbRetired() {
+    try {
+      const parsed = JSON.parse(fsSync.readFileSync(SETTINGS_PATH, 'utf8'))
+      return normalizeWbRetired(parsed && parsed.wbRetired)
+    } catch {
+      return []
+    }
+  }
+
   function readPersistedBaseline() {
     try {
       const parsed = JSON.parse(fsSync.readFileSync(SETTINGS_PATH, 'utf8'))
@@ -1545,6 +1622,9 @@ export function apply(ctx, _config) {
             // 上次读到的 WB 账号明细：账号掉线时用来沿用上次读数（用户 m17435）。
             // 只放本机 settings.json，不写进 CSV 头（它不是要随表搬走的东西）。
             wbAccounts: state.lastWbSnapshot,
+            // 用户主动退役掉的账号（m17980）：同样只在本机，退役的是「这台机器上
+            // 的这份采集」，不该跟着 CSV 搬到别的机器去。
+            wbRetired: state.lastWbRetired,
             sources: state.sources,
             scales: state.scales,
             // 卡券编号/子账号不是密钥，但同样只有用户自己填，默认留空。
@@ -1572,6 +1652,9 @@ export function apply(ctx, _config) {
       sources: Object.assign({}, state.sources),
       scales: Object.assign({}, state.scales),
       wbPercent: state.scales.wb,
+      // 退役的 WB 账号清单也写进表里（用户 m19172）：这样「搬走一张 csv =
+      // 搬走全部数据」，换台机器接着用也不会把已删账号的旧读数算回来。
+      wbRetired: state.lastWbRetired,
     }
   }
   async function writeSettingsMeta () {
@@ -1613,6 +1696,14 @@ export function apply(ctx, _config) {
       )
       if (JSON.stringify(next) !== JSON.stringify(state.scales)) { state.scales = next; changed = true }
     }
+    // 退役清单随表走：csv 里带了就以表为准（用户 m19172）。
+    if (meta.wbRetired !== undefined) {
+      const next = normalizeWbRetired(meta.wbRetired)
+      if (JSON.stringify(next) !== JSON.stringify(state.lastWbRetired)) {
+        state.lastWbRetired = next
+        changed = true
+      }
+    }
     return changed
   }
   const saved = loadSettings()
@@ -1652,6 +1743,8 @@ export function apply(ctx, _config) {
     lastWbAccounts: null,
     // 上次读到的 WB 账号明细（[{id,name,value,at}]），掉线沿用就靠它。
     lastWbSnapshot: normalizeWbAccounts(saved && saved.wbAccounts),
+    // 用户主动退役掉的 WB 账号 key（[{id,name,at}]，m17980）：不再沿用它们的旧读数。
+    lastWbRetired: normalizeWbRetired(saved && saved.wbRetired),
     // 最近一次 wb 采样里沿用了几次上次读数、分别是谁
     lastWbRemembered: [],
     lastAliyunOk: null,
@@ -1768,7 +1861,12 @@ export function apply(ctx, _config) {
           const persistedAccounts = readPersistedWbAccounts()
           const memoryAccounts = normalizeWbAccounts(state.lastWbSnapshot)
           const rememberedAccounts = persistedAccounts.length >= memoryAccounts.length ? persistedAccounts : memoryAccounts
-          const source = await readWbCredits(ctx, rememberedAccounts)
+          // 退役清单取「内存 + settings.json」的并集：多开 DSH 时另一个窗口刚退役的
+          // 账号，这边这次采样也必须不再沿用。
+          const retiredKeys = Array.from(
+            new Set([...wbRetiredKeys(state.lastWbRetired), ...wbRetiredKeys(readPersistedWbRetired())]),
+          )
+          const source = await readWbCredits(ctx, rememberedAccounts, { retired: retiredKeys })
           raw = source.value
           sourceName = source.source || key
           accountBreakdown = source.accounts || null
@@ -2063,6 +2161,10 @@ export function apply(ctx, _config) {
       // 这次有几个账号是「读不到、沿用上次读数」（用户 m17435）。
       wbRemembered: state.lastWbRemembered,
       wbRememberedCount: Array.isArray(state.lastWbRemembered) ? state.lastWbRemembered.length : 0,
+      // 用户主动退役掉的账号（m17980）：面板拿它显示「已退役 N 个」，
+      // 并决定要不要给「恢复」入口。
+      wbRetired: state.lastWbRetired,
+      wbRetiredCount: Array.isArray(state.lastWbRetired) ? state.lastWbRetired.length : 0,
       lastAliyunOk: state.lastAliyunOk,
       lastAliyunError: state.lastAliyunError,
       lastUtOk: state.lastUtOk,
@@ -2147,6 +2249,115 @@ export function apply(ctx, _config) {
         // 用于修掉 Excel / 旧实例把行挪到顶部留下的乱序。
         const result = await withCsvLock(() => normalizeCsvFile(CSV_PATH))
         sendJson(res, 200, Object.assign({ ok: true }, result))
+        return
+      }
+      if (sub === 'retire-wb') {
+        // 退役一个 WB 账号（用户 m17980）：在上游删掉账号后，折线要如实掉到只剩
+        // 现存账号的水平，但这一下跌不能算成消费。
+        //
+        // 两步一起做，缺一不可：
+        //   1. 把账号记进退役清单 → 以后采样不再沿用它的旧读数（否则折线永远掉不下去）；
+        //   2. 立刻补写一条 `wbr` 行，值是「剩下账号的合计」→ 画图时这条线把基线
+        //      挪过去，于是掉下去的那一截既体现在折线上、又不进花费/累计。
+        const body = await readJsonBody(req)
+        if (body === null) {
+          sendJson(res, 400, fail('bad_request', '请求体不是合法的 JSON。'))
+          return
+        }
+        const wantId = typeof body.id === 'string' ? body.id.trim() : ''
+        const wantName = typeof body.name === 'string' ? body.name.trim() : ''
+        if (wantId === '' && wantName === '') {
+          sendJson(res, 400, fail('bad_request', '退役账号要给出 id 或 name。'))
+          return
+        }
+        // 先从「内存 + settings.json」里找到这个账号，拿到规范化的 id/name。
+        const known = normalizeWbAccounts(state.lastWbSnapshot)
+        const persistedKnown = readPersistedWbAccounts()
+        const pool = persistedKnown.length > known.length ? persistedKnown : known
+        const hit = pool.find((account) => {
+          const key = wbAccountKey(account)
+          if (wantId !== '' && account.id === wantId) return true
+          if (wantName !== '' && account.accountName === wantName) return true
+          return wantId !== '' && key === wantId
+        })
+        if (!hit && wantId === '') {
+          sendJson(res, 404, fail('wb_account_unknown', '找不到这个 WB 账号：' + wantName))
+          return
+        }
+        const entry = {
+          id: (hit && hit.id) || wantId || '',
+          name: (hit && hit.accountName) || wantName || '',
+          at: new Date().toISOString(),
+        }
+        // 并进内存与磁盘两份清单（多开 DSH 时两边都要知道）。
+        const merged = normalizeWbRetired([...(state.lastWbRetired || []), entry, ...readPersistedWbRetired()])
+        state.lastWbRetired = merged
+        saveSettings()
+        // 退役之后重新读一次合计：拿到「剩下多少」。读不到就退化成 0 行也不写，
+        // 免得凭空写一条 0 把折线砸到底。
+        let remainder = null
+        let remainderError = null
+        try {
+          const source = await readWbCredits(ctx, [], { retired: wbRetiredKeys(merged) })
+          remainder = source.value
+          if (Array.isArray(source.snapshot)) state.lastWbSnapshot = source.snapshot
+        } catch (err) {
+          remainderError = messageOf(err)
+        }
+        let landed = false
+        if (remainder !== null && Number.isFinite(remainder)) {
+          const written = await withCsvLock(() =>
+            appendCsvRow(
+              CSV_PATH,
+              // 接缝写成一条普通的 wb 行 + 第 4 列 `seam` 标记：折线自然掉下去，
+              // 花费/累计看到标记就只挪基线、不计差额（用户 m19172）。
+              { time: formatTimestamp(new Date()), kind: KIND_WB, value: remainder, seam: true },
+              { dedupeMinute: true, detail: true },
+            ),
+          )
+          landed = written.added.length > 0
+        }
+        saveSettings()
+        sendJson(res, 200, {
+          ok: true,
+          retired: entry,
+          retiredCount: merged.length,
+          remainder,
+          remainderError,
+          seamWritten: landed,
+          // 折线不用改：它只认 `wb` 行，下一次采样就会落在剩下账号的水平上。
+          note: '已退役；下一次采样起折线只按现存账号计算，掉下去的那一截不计入消费。',
+        })
+        return
+      }
+      if (sub === 'restore-wb') {
+        // 「恢复」一个退役掉的账号（用户 m17980）：把它从退役清单里拿掉，
+        // 下次采样就又会去读它、并在读不到时沿用旧读数。
+        const body = await readJsonBody(req)
+        if (body === null) {
+          sendJson(res, 400, fail('bad_request', '请求体不是合法的 JSON。'))
+          return
+        }
+        const wantId = typeof body.id === 'string' ? body.id.trim() : ''
+        const wantName = typeof body.name === 'string' ? body.name.trim() : ''
+        if (wantId === '' && wantName === '') {
+          sendJson(res, 400, fail('bad_request', '恢复账号要给出 id 或 name。'))
+          return
+        }
+        const merged = [...(state.lastWbRetired || []), ...readPersistedWbRetired()]
+        const kept = merged.filter((entry) => {
+          if (!entry) return false
+          if (wantId !== '' && entry.id === wantId) return false
+          if (wantName !== '' && entry.name === wantName) return false
+          return true
+        })
+        state.lastWbRetired = normalizeWbRetired(kept)
+        saveSettings()
+        sendJson(res, 200, {
+          ok: true,
+          retired: state.lastWbRetired,
+          retiredCount: state.lastWbRetired.length,
+        })
         return
       }
       if (sub === 'settings') {

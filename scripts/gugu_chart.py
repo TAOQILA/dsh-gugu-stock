@@ -124,6 +124,16 @@ SERIES_LABELS = {"ds": "DS 余额", "wb": "WB 积分", "aliyun": "阿里云卡�
 SERIES_HATCH = {"ds": "", "wb": "///", "aliyun": "...", "ut": ""}
 # CSV 第 2 列的别名：阿里云写成短名 `al`，内部仍叫 aliyun。
 CSV_KIND_ALIASES = {"al": "aliyun"}
+# 「WB 基线接缝」行（v1.25）：用户在上游删掉某个 WB 账号后补写的一行，
+# 值 = 删完剩下的总额。它不属于任何要画的序列——
+#   * 折线只认 `wb` 行，所以删号后折线自然掉到只剩现存账号的水平；
+#   * 花费/累计把它当成「把 previous 挪到这儿、不算差额」的接缝，
+#     于是那一下下降不会被记成消费（否则会凭空多出上千积分的花费）。
+# 这是 CSV 只能追加、不能改历史行（见 index.js 顶部）时的唯一干净做法。
+WB_RESET_KIND = "wbr"
+# CSV 第 4 列（标记）里的接缝取值。文件里写成 `2026-12-12 20:21:30,wb,272.89,seam`，
+# 解析后内部折算成上面的 WB_RESET_KIND，历史文件里写在来源列的 `wbr` 仍然兼容。
+SEAM_FLAG = "seam"
 # 每条序列的「高度缩放百分比」：y = value * scale / 100。
 # 默认 DS=100（元）、WB=3.25%（积分）、阿里云=12.5%（元）。
 # 余额型三条是百分比；ut 是 divisor（每 1 个纵轴单位 = 多少 token），
@@ -454,6 +464,8 @@ def parse_rows(csv_path: str) -> list[tuple[str, str, str, float]]:
     """
     text = read_text(csv_path)
     rows: list[tuple[str, str, str, float]] = []
+    # 与 rows 一一对应的「当天第几秒」，只用来排序，不参与画图。
+    order: list[int] = []
     for cells in csv.reader(text.splitlines()):
         if len(cells) < 2:
             continue
@@ -464,13 +476,21 @@ def parse_rows(csv_path: str) -> list[tuple[str, str, str, float]]:
         if not match:
             continue
         year, month, day, hour, minute = (int(match.group(i)) for i in range(1, 6))
+        second = int(match.group(6) or 0)
         if len(cells) >= 3:
             marker = cells[1].strip().lower()
             # CSV 里阿里云一列写短名 `al`（旧版本可能写过 `aliyun`），内部序列名仍是 aliyun。
             marker = CSV_KIND_ALIASES.get(marker, marker)
+            # 接缝行（用户 m17980 / m19172）：第 4 列标 `seam`，值是删号后剩下的总额。
+            # 老文件可能把接缝写在来源列（`wbr`），这里一并折算。
+            flag = cells[3].strip().lower() if len(cells) >= 4 else ""
+            legacy_seam = marker == WB_RESET_KIND
+            if legacy_seam:
+                marker = "wb"
             if marker not in SERIES_ORDER:
                 continue
-            kind = marker
+            # 内部继续用 WB_RESET_KIND 表示「这条不画、只挪基线」，与 CSV 的列无关。
+            kind = WB_RESET_KIND if (legacy_seam or SEAM_FLAG in flag.split()) else marker
             raw = cells[2]
         else:
             kind = "ds"
@@ -482,7 +502,14 @@ def parse_rows(csv_path: str) -> list[tuple[str, str, str, float]]:
         date = f"{year:04d}-{month:02d}-{day:02d}"
         time = f"{hour:02d}:{minute:02d}"
         rows.append((date, time, kind, value))
-    rows.sort(key=lambda row: (row[0], row[1], row[2]))
+        order.append(hour * 3600 + minute * 60 + second)
+    # 排序必须精确到秒：`wbr`（删号接缝）写在「删号前最后一次采样」之后
+    # （例如 20:21:16 采样、20:21:30 写接缝）。两者若只截断到分钟就并列成
+    # 20:21，一旦接缝排到前面，基线先被挪到新值、随后读到的旧值又把它顶回去，
+    # 最后掉回新值那一跌就被误算成消费（用户 m19033：今天凭空多出一千多）。
+    # 按秒排就永远是新读数在前、接缝在后，顺序天然正确。
+    order_index = sorted(range(len(rows)), key=lambda i: (rows[i][0], order[i], rows[i][2]))
+    rows = [rows[i] for i in order_index]
     return rows
 
 
@@ -1107,6 +1134,11 @@ def spend_by_day(rows: list[tuple[str, str, str, float]], kind: str = "ds") -> d
     spend: dict[str, float] = {}
     previous: float | None = None
     for date, _time, row_kind, value in rows:
+        # 删号接缝：把基线直接挪过去，这一下跌不算花掉的钱（用户 m17980）。
+        if row_kind == WB_RESET_KIND:
+            if kind == "wb":
+                previous = value
+            continue
         if row_kind != kind:
             continue
         if previous is not None and previous > value:
@@ -1172,6 +1204,9 @@ def build_spend(
     totals = {name: spend_by_day(rows, name) if wanted[name] else {} for name in SERIES_ORDER}
     in_window = {name: False for name in SERIES_ORDER}
     for row in rows:
+        # wbr 是接缝行，不属于任何一条要画的序列，跳过（否则 wanted['wbr'] KeyError）。
+        if row[2] == WB_RESET_KIND:
+            continue
         if wanted[row[2]] and window[0] <= row[0] <= window[-1]:
             in_window[row[2]] = True
     # ut（v1.19）：柱高是「当天消耗了多少 token」，直接取每日增量，不走 spend_by_day。
@@ -1444,6 +1479,11 @@ def build_total(
             continue
         previous: float | None = None
         for date, time, row_kind, value in rows:
+            # 删号接缝（用户 m17980）：基线挪过去，掉下去的那一截不计入累计消耗。
+            if row_kind == WB_RESET_KIND:
+                if name == "wb":
+                    previous = value
+                continue
             if row_kind != name:
                 continue
             index = day_index.get(date)
